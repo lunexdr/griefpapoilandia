@@ -1,6 +1,6 @@
-# Servidor de Gun Sandbox · 2.4
+# Servidor de Gun Sandbox · 2.6
 
-Servidor para cuentas, perfiles, amistades, notificaciones, búsqueda de rival y duelos 1v1. Usar este repositorio no activa ningún servicio por sí solo. Clientes 2.2, 2.3 y 2.4 (protocolo 3). Python 3.11 o posterior. Un proceso, una instancia. Se usa SQLite para desarrollo local y PostgreSQL de Neon para la nube. El servidor no incluye cuentas ni credenciales.
+Servidor para cuentas, perfiles, amistades, notificaciones, búsqueda de rival y duelos 1v1. Usar este repositorio no activa ningún servicio por sí solo. Clientes 2.2 a 2.6 (protocolo 3). Para el panel de administración se requiere la versión 2.6. Python 3.11 o posterior. Un proceso, una instancia. Se usa SQLite para desarrollo local y PostgreSQL de Neon para la nube. El servidor no incluye cuentas ni credenciales.
 
 ## Prueba local en ordenador
 1. Abre una terminal en la raíz de este repositorio.
@@ -18,6 +18,9 @@ Servidor para cuentas, perfiles, amistades, notificaciones, búsqueda de rival y
 4. Comprueba que la URL HTTPS pública del servicio, terminada en /salud, devuelva «Gun Sandbox: OK». En Godot, usa la dirección pública del servicio con el formato `wss://nombre-del-servicio.onrender.com/juego`, no la de Neon. Para una prueba en depuración: Iniciar sesión → Servidor → Guardar. Antes de distribuir, configura red/servidor en la sección [gun_sandbox] de project.godot con la URL real. Así los jugadores no necesitan configurar nada.
 5. Comprueba registro, acceso, amistades y un duelo con dos cuentas de prueba. Reinicia el servicio sin duelos activos y comprueba que los datos sigan ahí. Las cuentas se guardan en Neon, pero la sesión y la partida en curso no sobreviven a un reinicio. El cliente espera hasta dos minutos para abrir la conexión segura. El plan gratuito puede suspender el proceso; comprueba los límites de ambos servicios antes de la publicación.
 6. Para actualizar, revisa la configuración, conserva la misma base de datos y despliega el nuevo código sin duelos activos. La plantilla desactiva el despliegue automático. Para tu propio alojamiento, consulta Caddyfile.ejemplo y asegúrate de que el proxy acepte WebSockets y sirva HTTPS con un certificado válido.
+
+## Administración del juego
+El servicio admite un único ID de cuenta autorizado mediante la variable privada GS_ADMIN_ID. Configúrala en el alojamiento, no en el cliente. Si falta, no hay administrador. El rol no se asigna por nombre ni se hereda al borrar y registrar otra cuenta. Los poderes solo se aceptan en partidas con la cuenta administradora autenticada. Todos esos duelos son sin estadísticas para ambos participantes, incluso si el administrador no activa ningún poder. El rival recibe un aviso y puede retirarse. La edición 2.6 muestra el aviso permanente y el control para salir. Las versiones anteriores muestran un nombre de rival informativo.
 
 ## Operación y privacidad
 - Protege las copias de seguridad. Para SQLite usa la copia en línea; para Neon revisa el periodo de restauración disponible. No compartas la base ni los archivos de registro. Usa contraseñas únicas. Se almacenan sal y derivado scrypt, no contraseñas en texto plano. No se almacena una sesión en el dispositivo. Una cuenta solo admite una conexión activa.

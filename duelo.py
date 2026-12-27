@@ -9,6 +9,7 @@ ARMAS = json.loads((ROOT/'armas.json').read_text())
 DT = 1/30
 RONDAS = 5
 RADIO = .36
+POWERS = ('fly','shield','ammo','speed','rapid','damage','steady','auto')
 GROUPS = ((0,1,3,4,5,6,7,8,9,10,11,12),(2,13,14,15,16,17,18),(19,20,21),(22,))
 def equipment(values):
     if type(values) is list and len(values)==4 and all(type(a) is int and a in grp for a,grp in zip(values,GROUPS)):
@@ -76,6 +77,9 @@ class Jugador:
         self.explosions=0
         self.blast=None
         self.last=time.monotonic()
+        self.powers=set()
+        self.assist=0
+        self.vertical=0.
 
     def select(self,n):
         if type(n) is int and n in range(4) and n!=self.slot:
@@ -93,6 +97,7 @@ class Jugador:
             return float(v)
         self.yaw=num('yaw',7.)
         self.pitch=num('pitch',1.4)
+        self.vertical=num('vertical',1.) if 'fly' in self.powers else 0.
         self.move_x,self.move_z=num('x',1.),num('z',1.)
         self.select(m.get('select'))
         self.aim=m.get('aim') is True and self.gun<19
@@ -113,6 +118,11 @@ class Jugador:
         if time.monotonic()-self.last>.4:
             self.fire=False
             x=z=0.
+            self.vertical=0.
+        if 'fly' in self.powers:
+            self.slide=self.flight=0.
+            self.vy=self.vertical*6.
+            self.jump=self.dash=False
         ground=self.y<=.021
         if self.dash and ground and not self.slide:
             self.slide=.49
@@ -124,19 +134,26 @@ class Jugador:
             elif self.gun==20 and not self.used_jump:
                 self.vy=6.
                 self.used_jump=True
-        if self.gun==19 and self.fire and ground and not self.slide and not self.flight:
+        if 'fly' not in self.powers and self.gun==19 and self.fire and ground and not self.slide and not self.flight:
             self.vy=9.075
             self.flight=4.
             self.flash+=1
         self.jump=self.dash=False
-        speed=4.35 if self.aim else 8.
+        speed=(4.35 if self.aim else 8.)*(2 if 'speed' in self.powers else 1)
         if self.slide:
             self.slide=max(0.,self.slide-DT)
         else:
             self.vx,self.vz=x*speed,z*speed
-        self.vy-=(4.5 if self.flight else 17)*DT
+        if 'fly' not in self.powers: self.vy-=(4.5 if self.flight else 17)*DT
         self.flight=max(0.,self.flight-DT)
-        self.y=max(.02,self.y+self.vy*DT)
+        old_y=self.y
+        self.y=max(.02,min(11.,self.y+self.vy*DT))
+        if 'fly' in self.powers:
+            for a,b,w,h,low,high in boxes:
+                if abs(a-self.x)<w*.5+RADIO and abs(b-self.z)<h*.5+RADIO:
+                    if self.y<high and self.y+1.78>low:
+                        self.y=old_y
+                        break
         if self.y<=.02: self.vy=0.
         for axis,vel,limit in [('x',self.vx,extent[0]),('z',self.vz,extent[1])]:
             prev=getattr(self,axis)
@@ -150,6 +167,9 @@ class Jugador:
         self.reload=max(0.,self.reload-DT)
         if self.swapping: self.select((self.slot+1)%4)
         self.swapping=False
+        if 'ammo' in self.powers and self.gun<19:
+            self.ammo[self.gun]=ARMAS[self.gun]['mag']
+            self.reload=0.
         if self.gun<19 and (self.loading or (self.fire and not self.ammo[self.gun])) and not self.reload and self.ammo[self.gun]!=ARMAS[self.gun]['mag']:
             self.reload=ARMAS[self.gun]['reload']
         elif not self.reload and getattr(self,'recargando',False):
@@ -167,21 +187,37 @@ class Jugador:
 
     def impact(self,enemy,amount,head=False):
         self.head=head
-        self.damage=min(enemy.hp,amount)
+        self.damage=0 if 'shield' in enemy.powers else min(enemy.hp,amount*(3 if 'damage' in self.powers else 1))
         self.hit+=1
         return self.damage
 
     def disparo(self,enemy,boxes):
-        if self.cool or self.reload or (not self.fire and not self.burst) or self.gun==19: return 0
+        if self.cool or self.reload or self.gun==19: return 0
+        automatic=False
+        if self.assist and self.gun<19 and time.monotonic()-self.last<=.4:
+            ox,oy,oz=self.eye()
+            dx,dy,dz=enemy.x-ox,enemy.eye()[1]-oy,enemy.z-oz
+            dist=math.hypot(dx,dz)
+            if dist>.02:
+                yaw=math.atan2(-dx,-dz)
+                pitch=math.atan2(dy,dist)
+                dist3=math.hypot(dist,dy)
+                direction=(dx/dist3,dy/dist3,dz/dist3)
+                if not any(rayo((ox,oy,oz),direction,b)<dist3 for b in boxes):
+                    weight=self.assist*.01
+                    self.yaw+=math.remainder(yaw-self.yaw,math.tau)*weight
+                    self.pitch+= (pitch-self.pitch)*weight
+                    automatic='auto' in self.powers
+        if not self.fire and not self.burst and not automatic: return 0
         spec=ARMAS[self.gun]
         if self.gun not in (20,21):
             if not self.ammo[self.gun]: return 0
-            self.ammo[self.gun]-=1
-        self.cool=spec['rate']
+            if 'ammo' not in self.powers: self.ammo[self.gun]-=1
+        self.cool=spec['rate']*(.35 if 'rapid' in self.powers else 1.)
         if self.gun in (6,16):
             if not self.burst: self.burst=min(3,self.ammo[self.gun]+1)
             self.burst-=1
-            if self.burst: self.cool=.064
+            if self.burst: self.cool=.064*(.35 if 'rapid' in self.powers else 1.)
         self.flash+=1
         o=self.eye()
         pitch,yaw=self.pitch,self.yaw
@@ -219,11 +255,14 @@ class Jugador:
             target=(actor.x,actor.y+(.64 if actor.slide else .96),actor.z)
             direction=tuple(x-y for x,y in zip(target,self.blast))
             return math.dist(self.blast,target)<=3 and not any(rayo(self.blast,direction,b)<=1 for b in boxes)
-        return (50 if hits(self) else 0,self.impact(enemy,50) if hits(enemy) else 0)
+        return (50 if hits(self) and 'shield' not in self.powers else 0,self.impact(enemy,50) if hits(enemy) else 0)
 
 class Duelo:
-    def __init__(self,ids,level):
+    def __init__(self,ids,level,admin_side=None):
         self.ids=ids
+        self.admin_side=admin_side
+        self.options=set()
+        self.assist=0
         self.level=level
         self.extent=MAPAS[level]['size']
         self.boxes=list(cajas(level))
@@ -243,6 +282,21 @@ class Duelo:
         for p,kit in zip(self.players,kits):
             p.kit=equipment(kit)
             p.gun=p.kit[0]
+
+        if self.admin_side is not None:
+            self.players[self.admin_side].powers=self.options.copy()
+            self.players[self.admin_side].assist=self.assist
+
+    def set_admin(self,m):
+        if self.admin_side is None: return
+        self.options={k for k in POWERS if m.get(k) is True}
+        value=m.get('assist')
+        self.assist=value if type(value) is int and 0<=value<=100 else 0
+        p=self.players[self.admin_side]
+        p.powers=self.options.copy()
+        p.assist=self.assist
+        p.vertical=0.
+        if 'ammo' in p.powers: p.reload=0.
 
     def equip(self,side,values):
         if self.phase not in ('count','round'): return

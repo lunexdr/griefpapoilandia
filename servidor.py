@@ -17,6 +17,9 @@ def hash_pass(p,salt):
 class Servidor:
     def __init__(self,path=None, *, dsn=None, test=False):
         self.db=Almacen(path,dsn=dsn,test=test)
+        # El ID procede del alojamiento, no de un nombre o de un mensaje de red.
+        raw=os.getenv("GS_ADMIN_ID","")
+        self.admin_id=int(raw) if re.fullmatch(r'[1-9][0-9]{0,15}',raw) else None
         self.actions=asyncio.Lock()
         self.scores=set()
         self.online={}
@@ -48,7 +51,7 @@ class Servidor:
                 FROM users p WHERE """ + where
         rows=await self.db.all(sql,u,u,u,u,*args)
         return [dict(id=r['id'],name=r['name'],wins=r['wins'],losses=r['losses'],
-                     online=r['id'] in self.online,friend=bool(r['friend']),blocked=bool(r['blocked']),
+                     admin=self.is_admin(r['id']),online=r['id'] in self.online,friend=bool(r['friend']),blocked=bool(r['blocked']),
                      pending=[kind for kind in ('friend','duel') if r[kind+'_request']]) for r in rows]
 
     async def profile(self,u,who):
@@ -61,9 +64,17 @@ class Servidor:
         return [dict(i) for i in await self.db.all('''SELECT i.id,i.kind,i.src,u.name,i.arena FROM invitations i
                           JOIN users u ON u.id=i.src WHERE i.dst=? ORDER BY i.id DESC LIMIT 40''',u)]
 
+    def is_admin(self,u):
+        return self.admin_id is not None and u==self.admin_id and u in self.online
+
     async def refresh(self,u):
         if u in self.online:
-            self.to(u,'account',me=await self.profile(u,u),inbox=await self.inbox(u),queue=u in self.queue)
+            inbox=await self.inbox(u)
+            for m in inbox:
+                if m['kind']=='duel':
+                    m['practice']=self.is_admin(u) or self.is_admin(m['src'])
+            self.to(u,'account',me=await self.profile(u,u),inbox=inbox,
+                    queue=u in self.queue,admin=self.is_admin(u))
 
     async def blocked(self,a,b):
         return await self.db.one('SELECT 1 FROM blocks WHERE (a=? AND b=?) OR (a=? AND b=?)',a,b,b,a)
@@ -94,6 +105,7 @@ class Servidor:
             uid=row['id']
         require(uid not in self.online,'Esa cuenta ya tiene una sesión activa.')
         ws.uid=uid
+        ws.practice_enabled=m.get("practice_enabled") is True
         self.online[uid]=ws
         await self.refresh(uid)
 
@@ -103,8 +115,9 @@ class Servidor:
         if g:
             other=g.ids[1-g.ids.index(u)]
             self.games.pop(other,None)
-            self.to(other,'ended',reason='El rival ha salido. Duelo interrumpido.')
-            self.to(u,'ended',reason='Has abandonado el duelo.')
+            suffix=' Sin estadísticas.' if g.admin_side is not None else ''
+            self.to(other,'ended',reason='El rival ha salido. Duelo interrumpido.'+suffix)
+            self.to(u,'ended',reason='Has abandonado el duelo.'+suffix)
         await self.db.write("DELETE FROM invitations WHERE src=? AND kind='duel'",u)
         await self.refresh(u)
 
@@ -112,12 +125,20 @@ class Servidor:
         require(a in self.online and b in self.online,'El rival no está conectado.')
         require(a not in self.games and b not in self.games,'Hay un duelo en curso.')
         require(not await self.blocked(a,b),'El reto no está disponible.')
-        g=Duelo([a,b],arena)
+        # La clasificación depende solo de los dos IDs autenticados, nunca del cliente.
+        admin_side=0 if self.is_admin(a) else 1 if self.is_admin(b) else None
+        practice=admin_side is not None
+        g=Duelo([a,b],arena,admin_side=admin_side)
         for i,u in enumerate(g.ids):
             self.queue.pop(u,None)
             self.games[u]=g
             await self.db.write("DELETE FROM invitations WHERE (src=? OR dst=?) AND kind='duel'",u,u)
-            self.to(u,'start',side=i,arena=arena,rival=(await self.profile(u,g.ids[1-i]))['name'])
+            rival=(await self.profile(u,g.ids[1-i]))['name']
+            if practice and not self.online[u].practice_enabled:
+                rival='ADMIN - SIN PUNTOS'
+            self.to(u,'start',side=i,arena=arena,rival=rival,practice=practice,admin_side=admin_side)
+            if practice:
+                self.to(u,'notice',message='Trucos de administrador permitidos. Sin estadísticas. Puedes salir cuando quieras.')
             await self.refresh(u)
         self.broadcast(g)
 
@@ -200,6 +221,11 @@ class Servidor:
         if not u:
             require(op in ('login','register') and m.get('version')==self.ver,'Inicia sesión con la última versión del juego.')
             await self.login(ws,m,op)
+            return
+        if op=='admin_options':
+            g=self.games.get(u)
+            require(self.is_admin(u) and g and g.admin_side==g.ids.index(u),'Trucos no permitidos en este duelo.')
+            g.set_admin(m)
             return
         if op=='equip':
             g=self.games.get(u)
@@ -302,7 +328,7 @@ class Servidor:
             t+=1
             for g in set(self.games.values()):
                 win=g.step()
-                if win is not None:
+                if win is not None and g.admin_side is None:
                     job=asyncio.create_task(self._record_score(g.ids[win],g.ids[1-win]))
                     self.scores.add(job)
                     job.add_done_callback(self.scores.discard)
