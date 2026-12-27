@@ -24,7 +24,14 @@ async def main():
         app = Servidor(data/"cuentas.sqlite3")
     else:
         raise SystemExit("Configura DATABASE_URL para activar el servicio.")
-    await app.setup()
+    for attempt in range(3):
+        try:
+            await app.setup()
+            break
+        except DatosNoDisponibles:
+            await app.close()
+            if attempt == 2: raise
+            await asyncio.sleep(2)
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sig in (signal.SIGINT,signal.SIGTERM):
@@ -48,5 +55,5 @@ async def main():
 
 if __name__=='__main__':
     try: asyncio.run(main())
-    except DatosNoDisponibles:
-        raise SystemExit("No se pudo iniciar la base de datos. Revisa la configuración del servicio.") from None
+    except DatosNoDisponibles as exc:
+        raise SystemExit("No se pudo iniciar la base de datos. "+str(exc)) from None

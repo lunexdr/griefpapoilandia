@@ -2,6 +2,7 @@
 import asyncio
 import os
 import sqlite3
+from pathlib import Path
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
@@ -46,11 +47,25 @@ class Almacen:
         opts = dict(autocommit=True, row_factory=dict_row, prepare_threshold=None,
                     connect_timeout=12, application_name="gun_sandbox")
         if not self.test:
-            opts.update(sslmode="verify-full", sslrootcert="system")
+            bundle = Path('/etc/ssl/certs/ca-certificates.crt')
+            opts.update(sslmode="verify-full", sslrootcert=str(bundle) if bundle.is_file() else "system")
         try:
             self.conn = await psycopg.AsyncConnection.connect(self.dsn, **opts)
-        except (psycopg.Error, ValueError, OSError):
-            raise DatosNoDisponibles("No se pudo conectar a la base de datos.") from None
+        except (psycopg.Error, ValueError, OSError) as exc:
+            # Solo categorías fijas: no revelar la cadena ni el mensaje del controlador.
+            message = str(exc).lower()
+            reason = "conexión"
+            for category, fragments in (
+                ("certificado TLS", ("certificate", "sslrootcert", "ssl error", "sslmode", "tls")),
+                ("autenticación", ("password", "authentication", "sasl", "scram", "channel binding")),
+                ("nombre del servidor", ("resolve", "translate host", "name or service", "dns")),
+                ("red o espera", ("timed out", "timeout", "network", "refused", "unreachable")),
+                ("configuración", ("invalid", "missing", "not found", "does not exist")),
+            ):
+                if any(fragment in message for fragment in fragments):
+                    reason = category
+                    break
+            raise DatosNoDisponibles("Acceso a PostgreSQL: "+reason+".") from None
 
     async def close(self):
         if self.conn is not None:
