@@ -1,10 +1,11 @@
-"""Gun Sandbox: un único proceso, SQLite y WebSockets. No confía en el marcador del cliente."""
-import argparse, asyncio, hashlib, hmac, json, os, re, secrets, sqlite3, time
+"""Gun Sandbox: WebSockets, SQLite local o PostgreSQL. No confía en el marcador del cliente."""
+import argparse, asyncio, hashlib, hmac, json, os, re, secrets, time
 from collections import defaultdict, deque
 from pathlib import Path
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 from duelo import DT, MAPAS, Duelo
+from almacen import Almacen, DatosNoDisponibles
 
 class Rechazo(Exception): pass
 def require(value, msg):
@@ -14,24 +15,10 @@ def hash_pass(p,salt):
     return hashlib.scrypt(p.encode('utf8'),salt=salt,n=32768,r=8,p=1,maxmem=64*1024*1024)
 
 class Servidor:
-    def __init__(self,path):
-        self.db=sqlite3.connect(path)
-        self.db.row_factory=sqlite3.Row
-        self.db.executescript('''
-        PRAGMA foreign_keys=ON;
-        PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,
-          name TEXT COLLATE NOCASE UNIQUE, salt BLOB, digest BLOB, wins INTEGER DEFAULT 0, losses INTEGER DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS invitations(id INTEGER PRIMARY KEY AUTOINCREMENT,
-          src INTEGER REFERENCES users ON DELETE CASCADE, dst INTEGER REFERENCES users ON DELETE CASCADE,
-          kind TEXT, created INTEGER, arena INTEGER, UNIQUE(src,dst,kind));
-        CREATE TABLE IF NOT EXISTS friends(a INTEGER REFERENCES users ON DELETE CASCADE,
-          b INTEGER REFERENCES users ON DELETE CASCADE, PRIMARY KEY(a,b));
-        CREATE TABLE IF NOT EXISTS blocks(a INTEGER REFERENCES users ON DELETE CASCADE,
-          b INTEGER REFERENCES users ON DELETE CASCADE, PRIMARY KEY(a,b));
-        CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY, author INTEGER REFERENCES users ON DELETE CASCADE,
-          target INTEGER REFERENCES users ON DELETE CASCADE, created INTEGER, UNIQUE(author,target));
-        ''')
+    def __init__(self,path=None, *, dsn=None, test=False):
+        self.db=Almacen(path,dsn=dsn,test=test)
+        self.actions=asyncio.Lock()
+        self.scores=set()
         self.online={}
         self.games={}
         self.queue={}
@@ -39,32 +26,47 @@ class Servidor:
         self.hashes=asyncio.Semaphore(3)
         self.ver=3
 
-    def one(self,sql,*args): return self.db.execute(sql,args).fetchone()
-    def all(self,sql,*args): return self.db.execute(sql,args).fetchall()
-    def write(self,sql,*args):
-        with self.db: return self.db.execute(sql,args).lastrowid
+    async def setup(self):
+        await self.db.setup()
+
+    async def close(self):
+        if self.scores:
+            await asyncio.gather(*self.scores,return_exceptions=True)
+        await self.db.close()
+
     def to(self,u,op,**data):
         ws=self.online.get(u)
         if ws: ws.push(dict(op=op,**data))
 
-    def profile(self,u,who):
-        p=self.one("SELECT id,name,wins,losses FROM users WHERE id=?",who)
-        require(p,"Esa cuenta no existe.")
-        return dict(p,online=who in self.online,friend=bool(self.one('SELECT 1 FROM friends WHERE a=? AND b=?',u,who)),
-                    blocked=bool(self.one('SELECT 1 FROM blocks WHERE a=? AND b=?',u,who)),
-                    pending=[i[0] for i in self.all('SELECT kind FROM invitations WHERE src=? AND dst=?',u,who)])
+    async def profiles(self,u,where,*args):
+        # Una consulta por lista, no cuatro viajes a Neon por cada jugador.
+        sql="""SELECT p.id,p.name,p.wins,p.losses,
+                EXISTS(SELECT 1 FROM friends WHERE a=? AND b=p.id) AS friend,
+                EXISTS(SELECT 1 FROM blocks WHERE a=? AND b=p.id) AS blocked,
+                EXISTS(SELECT 1 FROM invitations WHERE src=? AND dst=p.id AND kind='friend') AS friend_request,
+                EXISTS(SELECT 1 FROM invitations WHERE src=? AND dst=p.id AND kind='duel') AS duel_request
+                FROM users p WHERE """ + where
+        rows=await self.db.all(sql,u,u,u,u,*args)
+        return [dict(id=r['id'],name=r['name'],wins=r['wins'],losses=r['losses'],
+                     online=r['id'] in self.online,friend=bool(r['friend']),blocked=bool(r['blocked']),
+                     pending=[kind for kind in ('friend','duel') if r[kind+'_request']]) for r in rows]
 
-    def inbox(self,u):
-        self.write("DELETE FROM invitations WHERE dst=? AND kind='duel' AND created<?",u,int(time.time())-120)
-        return [dict(i) for i in self.all('''SELECT i.id,i.kind,i.src,u.name,i.arena FROM invitations i
+    async def profile(self,u,who):
+        rows=await self.profiles(u,'p.id=?',who)
+        require(rows,"Esa cuenta no existe.")
+        return rows[0]
+
+    async def inbox(self,u):
+        await self.db.write("DELETE FROM invitations WHERE dst=? AND kind='duel' AND created<?",u,int(time.time())-120)
+        return [dict(i) for i in await self.db.all('''SELECT i.id,i.kind,i.src,u.name,i.arena FROM invitations i
                           JOIN users u ON u.id=i.src WHERE i.dst=? ORDER BY i.id DESC LIMIT 40''',u)]
 
-    def refresh(self,u):
+    async def refresh(self,u):
         if u in self.online:
-            self.to(u,'account',me=self.profile(u,u),inbox=self.inbox(u),queue=u in self.queue)
+            self.to(u,'account',me=await self.profile(u,u),inbox=await self.inbox(u),queue=u in self.queue)
 
-    def blocked(self,a,b):
-        return self.one('SELECT 1 FROM blocks WHERE (a=? AND b=?) OR (a=? AND b=?)',a,b,b,a)
+    async def blocked(self,a,b):
+        return await self.db.one('SELECT 1 FROM blocks WHERE (a=? AND b=?) OR (a=? AND b=?)',a,b,b,a)
 
     def limit(self,key,cap,period):
         now=time.monotonic()
@@ -79,23 +81,23 @@ class Servidor:
         require(isinstance(password,str) and 8<=len(password)<=72,'La contraseña debe tener entre 8 y 72 caracteres.')
         self.limit(('auth',ws.ip),40,60)
         self.limit(('name',name.lower()),8,60)
-        row=self.one('SELECT * FROM users WHERE name=?',name)
+        row=await self.db.one('SELECT * FROM users WHERE lower(name)=lower(?)',name)
         salt=row['salt'] if row else secrets.token_bytes(16)
         async with self.hashes:
             digest=await asyncio.to_thread(hash_pass,password,salt)
         if op=='register':
-            try:
-                uid=self.write('INSERT INTO users(name,salt,digest) VALUES(?,?,?)',name,salt,digest)
-            except sqlite3.IntegrityError: raise Rechazo('Ese nombre ya está en uso.')
+            account=await self.db.register(name,salt,digest)
+            require(account,"Ese nombre ya está en uso.")
+            uid=account['id']
         else:
             require(row and hmac.compare_digest(row['digest'],digest),'Nombre o contraseña incorrectos.')
             uid=row['id']
         require(uid not in self.online,'Esa cuenta ya tiene una sesión activa.')
         ws.uid=uid
         self.online[uid]=ws
-        self.refresh(uid)
+        await self.refresh(uid)
 
-    def leave(self,u):
+    async def leave(self,u):
         self.queue.pop(u,None)
         g=self.games.pop(u,None)
         if g:
@@ -103,83 +105,84 @@ class Servidor:
             self.games.pop(other,None)
             self.to(other,'ended',reason='El rival ha salido. Duelo interrumpido.')
             self.to(u,'ended',reason='Has abandonado el duelo.')
-        self.write("DELETE FROM invitations WHERE src=? AND kind='duel'",u)
-        self.refresh(u)
+        await self.db.write("DELETE FROM invitations WHERE src=? AND kind='duel'",u)
+        await self.refresh(u)
 
-    def start(self,a,b,arena):
+    async def start(self,a,b,arena):
         require(a in self.online and b in self.online,'El rival no está conectado.')
         require(a not in self.games and b not in self.games,'Hay un duelo en curso.')
-        require(not self.blocked(a,b),'El reto no está disponible.')
+        require(not await self.blocked(a,b),'El reto no está disponible.')
         g=Duelo([a,b],arena)
         for i,u in enumerate(g.ids):
             self.queue.pop(u,None)
             self.games[u]=g
-            self.write("DELETE FROM invitations WHERE (src=? OR dst=?) AND kind='duel'",u,u)
-            self.to(u,'start',side=i,arena=arena,rival=self.profile(u,g.ids[1-i])['name'])
-            self.refresh(u)
+            await self.db.write("DELETE FROM invitations WHERE (src=? OR dst=?) AND kind='duel'",u,u)
+            self.to(u,'start',side=i,arena=arena,rival=(await self.profile(u,g.ids[1-i]))['name'])
+            await self.refresh(u)
         self.broadcast(g)
 
     def broadcast(self,g):
         msg=g.snap()
         for u in g.ids: self.online[u].push(msg)
 
-    def social(self,u,op,m):
+    async def social(self,u,op,m):
         v=m.get('id')
         require(type(v) in (int,float) and 1<=v<=2**53 and int(v)==v,'Solicitud no válida.')
         v=int(v)
         if op in ('accept','decline'):
-            self.inbox(u)
-            pending=self.one('SELECT * FROM invitations WHERE id=? AND dst=?',v,u)
+            await self.inbox(u)
+            pending=await self.db.one('SELECT * FROM invitations WHERE id=? AND dst=?',v,u)
             require(pending,'Esta solicitud ya no está disponible.')
             other=pending['src']
             if op=='accept':
                 if pending['kind']=='duel':
-                    self.start(other,u,pending['arena'])
+                    await self.start(other,u,pending['arena'])
                 else:
-                    require(not self.blocked(u,other),'Solicitud no disponible.')
-                    with self.db:
-                        self.db.executemany('INSERT OR IGNORE INTO friends VALUES(?,?)',[(u,other),(other,u)])
-                    self.to(other,'notice',message=self.profile(u,u)['name']+' ha aceptado tu solicitud de amistad.')
-            self.write('DELETE FROM invitations WHERE id=?',v)
-            self.refresh(u)
-            self.refresh(other)
+                    require(not await self.blocked(u,other),'Solicitud no disponible.')
+                    async with self.db.transaction() as run:
+                        await run('INSERT INTO friends VALUES(?,?),(?,?) ON CONFLICT DO NOTHING',(u,other,other,u))
+                        await run('DELETE FROM invitations WHERE id=?',(v,))
+                    self.to(other,'notice',message=(await self.profile(u,u))['name']+' ha aceptado tu solicitud de amistad.')
+            await self.db.write('DELETE FROM invitations WHERE id=?',v)
+            await self.refresh(u)
+            await self.refresh(other)
             return
-        profile=self.profile(u,v)
+        profile=await self.profile(u,v)
         if op=='profile':
             self.to(u,'profile',profile=profile)
             return
         require(v!=u,'No puedes enviarte una solicitud.')
         if op in ('friend','duel'):
-            require(not self.blocked(u,v),'Solicitud no disponible.')
+            require(not await self.blocked(u,v),'Solicitud no disponible.')
             require(op not in profile['pending'],'Ya se ha enviado la solicitud.')
-            require(len(self.inbox(v))<40,'El buzón de este jugador está lleno.')
+            require(len(await self.inbox(v))<40,'El buzón de este jugador está lleno.')
             if op=='friend':
                 require(not profile['friend'],'Ya sois amigos.')
-                require(not self.one("SELECT 1 FROM invitations WHERE src=? AND dst=? AND kind='friend'",v,u),
+                require(not await self.db.one("SELECT 1 FROM invitations WHERE src=? AND dst=? AND kind='friend'",v,u),
                         'Revisa tus notificaciones: ya te ha enviado una solicitud.')
             else:
                 require(profile['online'] and v not in self.games,'El rival no está disponible.')
             arena=m.get('arena',0)
             require(type(arena) in (float,int) and 0<=arena<len(MAPAS) and int(arena)==arena,'Mapa no válido.')
             arena=int(arena)
-            self.write("INSERT INTO invitations(src,dst,kind,created,arena) VALUES(?,?,?,?,?)",u,v,op,int(time.time()),arena)
+            await self.db.write("INSERT INTO invitations(src,dst,kind,created,arena) VALUES(?,?,?,?,?)",u,v,op,int(time.time()),arena)
             self.to(u,'notice',message='Solicitud enviada a '+profile['name']+'.')
-            self.refresh(v)
+            await self.refresh(v)
         elif op in ('block','report','unfriend'):
-            with self.db:
+            async with self.db.transaction() as run:
                 if op=='report':
-                    self.db.execute('INSERT OR IGNORE INTO reports VALUES(NULL,?,?,?)',(u,v,int(time.time())))
+                    await run('INSERT INTO reports(author,target,created) VALUES(?,?,?) ON CONFLICT DO NOTHING',(u,v,int(time.time())))
                 if op!='unfriend':
-                    self.db.execute('INSERT OR IGNORE INTO blocks VALUES(?,?)',(u,v))
-                    self.db.execute('DELETE FROM invitations WHERE (src=? AND dst=?) OR (src=? AND dst=?)',(u,v,v,u))
-                self.db.execute('DELETE FROM friends WHERE (a=? AND b=?) OR (a=? AND b=?)',(u,v,v,u))
-            self.refresh(u)
-            self.refresh(v)
+                    await run('INSERT INTO blocks VALUES(?,?) ON CONFLICT DO NOTHING',(u,v))
+                    await run('DELETE FROM invitations WHERE (src=? AND dst=?) OR (src=? AND dst=?)',(u,v,v,u))
+                await run('DELETE FROM friends WHERE (a=? AND b=?) OR (a=? AND b=?)',(u,v,v,u))
+            await self.refresh(u)
+            await self.refresh(v)
             self.to(u,'notice',message={'block':'Jugador bloqueado.','report':'Informe enviado. Jugador bloqueado.','unfriend':'Amistad eliminada.'}[op])
         elif op=='unblock':
-            self.write('DELETE FROM blocks WHERE a=? AND b=?',u,v)
+            await self.db.write('DELETE FROM blocks WHERE a=? AND b=?',u,v)
             self.to(u,'notice',message='Jugador desbloqueado.')
-        self.to(u,'profile',profile=self.profile(u,v))
+        self.to(u,'profile',profile=await self.profile(u,v))
 
     async def handle(self,ws,m):
         op=m.get('op')
@@ -189,6 +192,10 @@ class Servidor:
             g=self.games.get(u)
             if g and g.phase=='play': g.players[g.ids.index(u)].input(m)
             return
+        async with self.actions:
+            await self._request(ws,m,op,u)
+
+    async def _request(self,ws,m,op,u):
         self.limit(('action',ws),80,10)
         if not u:
             require(op in ('login','register') and m.get('version')==self.ver,'Inicia sesión con la última versión del juego.')
@@ -198,49 +205,51 @@ class Servidor:
             g=self.games.get(u)
             if g: g.equip(g.ids.index(u),m.get('kit'))
             return
-        if op=='leave': self.leave(u); return
+        if op=='leave': await self.leave(u); return
         require(u not in self.games,'Termina primero el duelo.')
         if op=='logout':
-            self.detach(ws)
+            await self.detach(ws)
             ws.push(dict(op='signed_out'))
         elif op=='delete':
             pw=m.get('password','')
             require(isinstance(pw,str) and 8<=len(pw)<=72,'Escribe tu contraseña.')
             self.limit(('delete',u),5,60)
-            row=self.one('SELECT * FROM users WHERE id=?',u)
+            row=await self.db.one('SELECT * FROM users WHERE id=?',u)
             digest=await asyncio.to_thread(hash_pass,pw,row['salt'])
             require(hmac.compare_digest(row['digest'],digest),'Contraseña incorrecta.')
-            self.detach(ws)
-            self.write('DELETE FROM users WHERE id=?',u)
+            await self.detach(ws)
+            await self.db.write('DELETE FROM users WHERE id=?',u)
             ws.push(dict(op='signed_out',deleted=True))
         elif op=='search':
             name=m.get('name','')
             require(isinstance(name,str) and re.fullmatch('[a-zA-Z0-9_]{1,16}',name),'Escribe el nombre de un jugador.')
-            res=self.all('SELECT id FROM users WHERE instr(lower(name),lower(?))>0 ORDER BY name=? DESC,name LIMIT 40',name,name)
-            self.to(u,'results',items=[self.profile(u,p[0]) for p in res])
+            # Sólo se aceptan nombres ASCII; '_' debe buscarse como un carácter literal.
+            match='strpos(lower(name),lower(?))' if self.db.pg else 'instr(lower(name),lower(?))'
+            res=await self.profiles(u,match+'>0 ORDER BY lower(name)=lower(?) DESC,name LIMIT 40',name,name)
+            self.to(u,'results',items=res)
         elif op=='friends':
-            self.to(u,'friends',items=[self.profile(u,p[0]) for p in self.all('SELECT b FROM friends WHERE a=? ORDER BY b',u)])
+            self.to(u,'friends',items=await self.profiles(u,'p.id IN (SELECT b FROM friends WHERE a=?) ORDER BY p.id',u))
         elif op=='sync':
-            self.refresh(u)
+            await self.refresh(u)
         elif op=='queue':
             if u in self.queue:
                 del self.queue[u]
             else:
                 for v in list(self.queue):
-                    if not self.blocked(u,v):
-                        self.start(v,u,random_arena())
+                    if not await self.blocked(u,v):
+                        await self.start(v,u,random_arena())
                         return
                 self.queue[u]=True
-            self.refresh(u)
+            await self.refresh(u)
         elif op in ('block','unblock','report','unfriend','friend','duel','profile','accept','decline'):
-            self.social(u,op,m)
+            await self.social(u,op,m)
         else: raise Rechazo('Acción no válida.')
 
-    def detach(self,ws):
+    async def detach(self,ws):
         if ws.uid:
             u=ws.uid
             self.online.pop(u,None)
-            self.leave(u)
+            await self.leave(u)
             ws.uid=None
 
     async def socket(self,ws):
@@ -263,15 +272,28 @@ class Servidor:
                     require(type(m)==dict,'Formato no válido.')
                     if m.get('op')=='input': self.limit(('input',ws),120,1)
                     await self.handle(ws,m)
+                except DatosNoDisponibles:
+                    ws.push(dict(op='error',message='El servidor está recuperando la conexión. Inténtalo de nuevo.'))
                 except Rechazo as err: ws.push(dict(op='error',message=str(err)))
                 except (ValueError, RecursionError): await ws.close(1007); break
         except ConnectionClosed: pass
         finally:
-            self.detach(ws)
+            try:
+                async with self.actions: await self.detach(ws)
+            except DatosNoDisponibles: pass
             self.limits.pop(('action',ws),None)
             self.limits.pop(('input',ws),None)
             writer.cancel()
             await asyncio.gather(writer,return_exceptions=True)
+
+    async def _record_score(self,winner,loser):
+        # La red de la base de datos no debe parar la simulación de los duelos.
+        try:
+            async with self.actions:
+                await self.db.score(winner,loser)
+        except DatosNoDisponibles:
+            for u in (winner,loser):
+                self.to(u,'notice',message='No se pudo confirmar el guardado del resultado.')
 
     async def tick(self):
         t=0
@@ -281,14 +303,17 @@ class Servidor:
             for g in set(self.games.values()):
                 win=g.step()
                 if win is not None:
-                    with self.db:
-                        self.db.execute('UPDATE users SET wins=wins+1 WHERE id=?',(g.ids[win],))
-                        self.db.execute('UPDATE users SET losses=losses+1 WHERE id=?',(g.ids[1-win],))
+                    job=asyncio.create_task(self._record_score(g.ids[win],g.ids[1-win]))
+                    self.scores.add(job)
+                    job.add_done_callback(self.scores.discard)
                 if t%2==0 or win is not None: self.broadcast(g)
                 if g.phase=='end':
                     for u in g.ids:
                         self.games.pop(u,None)
-                        self.refresh(u)
+                        try:
+                            async with self.actions: await self.refresh(u)
+                        except DatosNoDisponibles:
+                            self.to(u,'notice',message='No se pudo actualizar el perfil.')
             if t%900==0:
                 for k,q in list(self.limits.items()):
                     if not q or q[-1]<start-65: self.limits.pop(k,None)
@@ -298,10 +323,12 @@ def random_arena(): return secrets.randbelow(len(MAPAS))
 
 async def run(port,path):
     server=Servidor(path)
+    await server.setup()
     async with serve(server.socket,'127.0.0.1',port,max_size=4096,compression=None,
                      origins=[None],ping_interval=10,ping_timeout=10):
         print('Gun Sandbox escuchando en 127.0.0.1:'+str(port),flush=True)
-        await server.tick()
+        try: await server.tick()
+        finally: await server.close()
 
 if __name__=='__main__':
     os.umask(0o077)

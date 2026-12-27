@@ -14,6 +14,7 @@ class TestNube(unittest.IsolatedAsyncioTestCase):
                 nonlocal proc
                 env=dict(os.environ,GS_HOST='127.0.0.1',PORT='0',GS_DATA=data)
                 env.pop('RENDER',None)
+                env.pop('DATABASE_URL',None)
                 proc=await asyncio.create_subprocess_exec(sys.executable,'nube.py',
                     env=env,cwd=Path(__file__).resolve().parents[1],stdout=asyncio.subprocess.PIPE)
                 line=await asyncio.wait_for(proc.stdout.readline(),5)

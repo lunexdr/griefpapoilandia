@@ -4,6 +4,7 @@ from http import HTTPStatus
 from pathlib import Path
 from websockets.asyncio.server import serve
 from servidor import Servidor
+from almacen import DatosNoDisponibles, neon_url
 
 def request(connection, req):
     if req.path == '/salud':
@@ -15,12 +16,15 @@ def request(connection, req):
 
 async def main():
     os.umask(0o077)
-    data = Path(os.environ.get('GS_DATA','/var/data'))
-    if not data.is_dir():
-        raise SystemExit('Falta el directorio de datos. No se creará una base temporal.')
-    if os.getenv('RENDER')=='true' and not os.path.ismount(data):
-        raise SystemExit('Falta el disco persistente del servicio.')
-    app = Servidor(data/'cuentas.sqlite3')
+    if os.getenv("RENDER","").lower()=="true" or os.getenv("DATABASE_URL"):
+        app = Servidor(dsn=neon_url())
+    elif os.environ.get("GS_HOST")=="127.0.0.1" and os.environ.get("GS_DATA"):
+        data = Path(os.environ["GS_DATA"])
+        if not data.is_dir(): raise SystemExit("Falta el directorio de datos local.")
+        app = Servidor(data/"cuentas.sqlite3")
+    else:
+        raise SystemExit("Configura DATABASE_URL para activar el servicio.")
+    await app.setup()
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for sig in (signal.SIGINT,signal.SIGTERM):
@@ -40,6 +44,9 @@ async def main():
                 simulation.cancel()
                 await asyncio.gather(shutting_down,simulation,return_exceptions=True)
     finally:
-        app.db.close()
+        await app.close()
 
-if __name__=='__main__': asyncio.run(main())
+if __name__=='__main__':
+    try: asyncio.run(main())
+    except DatosNoDisponibles:
+        raise SystemExit("No se pudo iniciar la base de datos. Revisa la configuración del servicio.") from None
