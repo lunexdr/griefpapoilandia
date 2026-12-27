@@ -1,0 +1,18 @@
+# Plantilla para revisar antes de crear el servicio. Requiere aprobación de gasto.
+services:
+  - type: web
+    name: gun-sandbox
+    runtime: python
+    plan: starter
+    numInstances: 1
+    autoDeployTrigger: "off"
+    buildCommand: python -m pip install -r requirements.txt
+    startCommand: python nube.py
+    healthCheckPath: /salud
+    envVars:
+      - key: GS_DATA
+        value: /var/data
+    disk:
+      name: cuentas
+      mountPath: /var/data
+      sizeGB: 1
